@@ -3,14 +3,16 @@ const PORT = process.env.PORT || 10000
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ROLLBACK RELAY SERVER
-// The game now runs the SAME simulation on both players' machines (rollback netcode), so this server no longer
-// simulates anything. It handles rooms / lobby / spectators and forwards each player's per-frame input to the
+// The game runs the SAME simulation on both players' machines (rollback netcode), so this server does not
+// simulate anything. It handles rooms / lobby / spectators and forwards each player's per-frame input to the
 // other player (and to spectators) as fast as it can. Nothing here waits for a tick, so added latency is just the
 // network path.
 //
 // Wire messages (all JSON):
 //   client -> server  { type:"in",  f, v, s, a }   input for sim frame f; v = held(8 bits) | taps(8 bits) << 8,
 //                                                  s = sender's current frame, a = sender's measured frame advantage
+//   client -> server  { type:"bin", f, v, s, a }   BOT ROOM ONLY: the bot's input (computed by the human's client);
+//                                                  echoed straight back to that client as the bot's "in" (p = 1)
 //   client -> server  { type:"sum", f, h }         state checksum of frame f (peers compare to detect desyncs)
 //   client -> server  { type:"matchOver" }         the local sim reached game over (room closes shortly after)
 //   server -> client  same "in"/"sum" (+ p = sender's player index, used by spectators)
@@ -38,18 +40,11 @@ function sendRaw(socket, str) {
     if (socket && socket.readyState === WebSocket.OPEN) socket.send(str)
 }
 
-// ─── Room state ──────────────────────────────────────────────────────────────
-// Room = {
-//   code, public,
-//   players:    [ { socket, charIdx, colorIdx, ready } ],   max 2
-//   spectators: [ socket ],                                  max 4
-//   inGame, chars, colors, hist: [[], []], overTimer
-// }
 const rooms = new Map()
 
 function roomList() {
     return [...rooms.values()].filter(r => r.public).map(r => ({
-        code: r.code, players: r.players.length, spectators: r.spectators.length, inGame: r.inGame
+        code: r.code, players: r.players.length + (r.bot ? 1 : 0), spectators: r.spectators.length, inGame: r.inGame, bot: !!r.bot
     }))
 }
 
@@ -60,8 +55,10 @@ function broadcastLobby() {
 
 function startRoomSession(room) {
     room.inGame = true
-    room.chars  = room.players.map(p => CHAR_NAMES[p.charIdx] || "speedster")
-    room.colors = room.players.map(p => p.colorIdx | 0)
+    // bot room: the human is always player 0, the bot player 1 (its brain runs in the human's client, see "bin" below)
+    const seats = room.bot ? [room.players[0], room.botSeat] : room.players
+    room.chars  = seats.map(p => CHAR_NAMES[p.charIdx] || "speedster")
+    room.colors = seats.map(p => p.colorIdx | 0)
     room.hist   = [[], []]
     room.overTimer = null
     console.log(`Room ${room.code} started: ${room.chars.join(" vs ")}`)
@@ -74,11 +71,27 @@ function closeRoom(code) {
     room.players.forEach(p => { if (p.socket) sendToSocket(p.socket, { type: "roomClosed" }) })
     room.spectators.forEach(s => sendToSocket(s, { type: "roomClosed" }))
     rooms.delete(code)
+    if (room.bot) createBotRoom()          // the bot always has a room waiting for the next player
     broadcastLobby()
     console.log(`Room ${code} closed`)
 }
 
-// ─── Connection handler ──────────────────────────────────────────────────────
+// ─── Bot room ────────────────────────────────────────────────────────────────
+// One permanent room where a CPU waits for a player, so online mode can be tested alone. The server does not simulate the
+// game, so the bot's brain runs in the human's client (the same AI as singleplayer). The client sends the bot's per-frame
+// input here as {type:"bin"}; it is echoed straight back as that player's "in", so it travels a real network round trip,
+// exactly like an opponent's input would (rollback, input delay and time sync behave as in a real match).
+const BOT_ROOM_CODE = "BOT1"   // 'O' is not in the room-code alphabet, so it can never collide with a normal room
+function createBotRoom() {
+    if (rooms.has(BOT_ROOM_CODE)) return
+    rooms.set(BOT_ROOM_CODE, {
+        code: BOT_ROOM_CODE, public: true, bot: true,
+        players: [], botSeat: { charIdx: Math.floor(Math.random() * CHAR_NAMES.length), colorIdx: 1, ready: true },
+        spectators: [], inGame: false, chars: null, colors: null, hist: [[], []], overTimer: null
+    })
+    console.log("Bot room " + BOT_ROOM_CODE + " ready")
+}
+
 wss.on("connection", socket => {
     console.log("Client connected")
     if (socket._socket && socket._socket.setNoDelay) socket._socket.setNoDelay(true)   // never let Nagle hold a packet back
@@ -101,7 +114,6 @@ wss.on("connection", socket => {
 function handleClientMessage(socket, data, rawMsg) {
     switch (data.type) {
 
-    // ── In-game input: relay immediately (the hot path, kept first) ─────
     case "in": {
         const room = rooms.get(socket._roomCode)
         if (!room || !room.inGame || socket._spectator) break
@@ -109,7 +121,6 @@ function handleClientMessage(socket, data, rawMsg) {
         if (idx < 0 || idx > 1) break
         const f = data.f, v = data.v
         if (!Number.isInteger(f) || f < 0 || !Number.isInteger(v) || v < 0 || v > 65535) break
-        // history for spectators (inputs arrive in order per player, so this is a plain append)
         const h = room.hist[idx]
         if (f === h.length && h.length < MAX_HIST_FRAMES) h.push(v)
         const out = '{"type":"in","f":' + f + ',"v":' + v + ',"s":' + ((data.s | 0)) + ',"a":' + (+data.a || 0) + ',"p":' + idx + '}'
@@ -119,7 +130,20 @@ function handleClientMessage(socket, data, rawMsg) {
         break
     }
 
-    // ── Desync checksum: pass to the opponent ───────────────────────────
+    // ── Bot room: the human's client computed the bot's input; send it back as the bot's ("in", p = 1) ──
+    case "bin": {
+        const room = rooms.get(socket._roomCode)
+        if (!room || !room.bot || !room.inGame || socket._spectator || socket._playerIdx !== 0) break
+        const f = data.f, v = data.v
+        if (!Number.isInteger(f) || f < 0 || !Number.isInteger(v) || v < 0 || v > 65535) break
+        const h = room.hist[1]
+        if (f === h.length && h.length < MAX_HIST_FRAMES) h.push(v)
+        const out = '{"type":"in","f":' + f + ',"v":' + v + ',"s":' + ((data.s | 0)) + ',"a":' + (+data.a || 0) + ',"p":1}'
+        sendRaw(socket, out)
+        for (const sp of room.spectators) sendRaw(sp, out)
+        break
+    }
+
     case "sum": {
         const room = rooms.get(socket._roomCode)
         if (!room || !room.inGame || socket._spectator) break
@@ -130,7 +154,6 @@ function handleClientMessage(socket, data, rawMsg) {
         break
     }
 
-    // ── A player's sim reached game over: close the room shortly after ──
     case "matchOver": {
         const room = rooms.get(socket._roomCode)
         if (!room || !room.inGame || socket._spectator || room.overTimer) break
@@ -138,20 +161,17 @@ function handleClientMessage(socket, data, rawMsg) {
         break
     }
 
-    // ── Latency probe (answered immediately) ────────────────────────────
     case "ping": {
         sendRaw(socket, '{"type":"pong","t":' + (+data.t || 0) + '}')
         break
     }
 
-    // ── Lobby browsing ──────────────────────────────────────────────────
     case "listRooms": {
         socket._inLobby = true
         sendToSocket(socket, { type: "roomList", rooms: roomList() })
         break
     }
 
-    // ── Create room ─────────────────────────────────────────────────────
     case "createRoom": {
         let code = generateRoomCode()
         while (rooms.has(code)) code = generateRoomCode()
@@ -172,23 +192,24 @@ function handleClientMessage(socket, data, rawMsg) {
         break
     }
 
-    // ── Join room ───────────────────────────────────────────────────────
     case "joinRoom": {
         const room = rooms.get(data.code)
         if (!room) { sendToSocket(socket, { type: "roomError", message: "Room not found." }); break }
-        if (room.players.length >= 2) { sendToSocket(socket, { type: "roomError", message: "Room is full." }); break }
+        if (room.players.length >= (room.bot ? 1 : 2)) { sendToSocket(socket, { type: "roomError", message: "Room is full." }); break }
         if (room.inGame) { sendToSocket(socket, { type: "roomError", message: "Game already in progress." }); break }
-        room.players.push({ socket, charIdx: 2, colorIdx: 1, ready: false })
+        room.botSeat && (room.botSeat.charIdx = Math.floor(Math.random() * CHAR_NAMES.length))   // a fresh random opponent each time
+        room.players.push({ socket, charIdx: room.bot ? 0 : 2, colorIdx: room.bot ? 0 : 1, ready: false })
         socket._inLobby   = false
         socket._roomCode  = data.code
         socket._playerIdx = 1
-        sendToSocket(socket, { type: "roomJoined", playerIdx: 1 })
+        socket._playerIdx = room.bot ? 0 : 1
+        sendToSocket(socket, { type: "roomJoined", playerIdx: socket._playerIdx, bot: !!room.bot })
+        if (room.bot) sendToSocket(socket, { type: "opponentCharReady", charIdx: room.botSeat.charIdx, colorIdx: room.botSeat.colorIdx, ready: true })
         broadcastLobby()
         console.log(`Player joined room ${data.code}`)
         break
     }
 
-    // ── Spectate room ───────────────────────────────────────────────────
     case "spectateRoom": {
         const room = rooms.get(data.code)
         if (!room) { sendToSocket(socket, { type: "roomError", message: "Room not found." }); break }
@@ -198,19 +219,16 @@ function handleClientMessage(socket, data, rawMsg) {
         socket._roomCode  = data.code
         socket._spectator = true
         sendToSocket(socket, { type: "spectateJoined", code: data.code })
-        // Late joiner: ship the whole input history so the client can re-simulate the match up to now.
         if (room.inGame) sendToSocket(socket, { type: "specInit", chars: room.chars, colors: room.colors, hist: room.hist })
         console.log(`Spectator joined room ${data.code}`)
         break
     }
 
-    // ── Close own room ──────────────────────────────────────────────────
     case "closeRoom": {
         if (socket._roomCode) closeRoom(socket._roomCode)
         break
     }
 
-    // ── Character select ready ──────────────────────────────────────────
     case "csReady": {
         const room = rooms.get(socket._roomCode)
         if (!room) break
@@ -229,13 +247,14 @@ function handleClientMessage(socket, data, rawMsg) {
                 ready:    room.players[idx].ready
             })
         }
-        if (room.players.length === 2 && room.players[0].ready && room.players[1].ready && !room.inGame) {
+        const everyoneReady = room.bot ? (room.players.length === 1 && room.players[0].ready)
+                                       : (room.players.length === 2 && room.players[0].ready && room.players[1].ready)
+        if (everyoneReady && !room.inGame) {
             startRoomSession(room)
         }
         break
     }
 
-    // Per-connection options from older clients: nothing to do any more.
     case "netopt": break
 
     default: break
@@ -250,13 +269,11 @@ function handleDisconnect(socket) {
     if (socket._spectator) {
         room.spectators = room.spectators.filter(s => s !== socket)
     } else {
-        // A player left: tell the other one and end the room
         closeRoom(code)
     }
     broadcastLobby()
 }
 
-// Keepalive: hosting proxies drop idle sockets, and a silently dead peer would otherwise keep a room alive.
 const pingTimer = setInterval(() => {
     wss.clients.forEach(c => {
         if (c._alive === false) { c.terminate(); return }
@@ -266,4 +283,5 @@ const pingTimer = setInterval(() => {
 }, PING_INTERVAL_MS)
 if (pingTimer.unref) pingTimer.unref()
 
+createBotRoom()
 console.log(`Rollback relay server running on port ${PORT}`)
