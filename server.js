@@ -13,6 +13,10 @@ const PORT = process.env.PORT || 10000
 //                                                  s = sender's current frame, a = sender's measured frame advantage
 //   client -> server  { type:"bin", f, v, s, a }   BOT ROOM ONLY: the bot's input (computed by the human's client);
 //                                                  echoed straight back to that client as the bot's "in" (p = 1)
+//   client -> server  { type:"createRoom", private, direct }   private = unlisted (join by code); direct (private rooms only) =
+//                                                  the creator allows a peer-to-peer WebRTC connection (players see each other's IP)
+//   client -> server  { type:"peekRoom", code }    ask a room's terms before joining -> { type:"roomInfo", code, direct, ... }
+//   client <-> server { type:"rtc", d }            WebRTC signaling (offer/answer/ICE), forwarded to the other player of a DIRECT room only
 //   client -> server  { type:"sum", f, h }         state checksum of frame f (peers compare to detect desyncs)
 //   client -> server  { type:"matchOver" }         the local sim reached game over (room closes shortly after)
 //   server -> client  same "in"/"sum" (+ p = sender's player index, used by spectators)
@@ -20,7 +24,7 @@ const PORT = process.env.PORT || 10000
 // ─────────────────────────────────────────────────────────────────────────────
 
 // perMessageDeflate off: messages are ~40 bytes, compression only adds latency.
-const wss = new WebSocket.Server({ port: PORT, perMessageDeflate: false, maxPayload: 4096 })
+const wss = new WebSocket.Server({ port: PORT, perMessageDeflate: false, maxPayload: 8192 })
 
 const PING_INTERVAL_MS = 20000      // keepalive + dead-peer detection
 const MAX_HIST_FRAMES  = 60 * 60 * 20   // 20 minutes of input history per player, then older joins are refused catch-up
@@ -31,6 +35,14 @@ function generateRoomCode() {
     let code = ""
     for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)]
     return code
+}
+
+// Per-connection throttle (max events per 10 s window under a key). Private rooms are guarded only by a short code, so
+// looking codes up (peekRoom / joinRoom) is throttled to make guessing them impractical.
+function tooFast(socket, key, max) {
+    const now = Date.now(), w = socket["_w_" + key]
+    if (!w || now - w.t > 10000) { socket["_w_" + key] = { t: now, n: 1 }; return false }
+    return ++w.n > max
 }
 
 function sendToSocket(socket, obj) {
@@ -44,7 +56,7 @@ const rooms = new Map()
 
 function roomList() {
     return [...rooms.values()].filter(r => r.public).map(r => ({
-        code: r.code, players: r.players.length + (r.bot ? 1 : 0), spectators: r.spectators.length, inGame: r.inGame, bot: !!r.bot
+        code: r.code, players: r.players.length + (r.bot ? 1 : 0), spectators: r.spectators.length, inGame: r.inGame, bot: !!r.bot, direct: !!r.direct
     }))
 }
 
@@ -130,6 +142,33 @@ function handleClientMessage(socket, data, rawMsg) {
         break
     }
 
+    // ── Look up a room's terms before joining (lets a joiner see that a room is DIRECT and confirm) ──
+    case "peekRoom": {
+        if (tooFast(socket, "lookup", 12)) { sendToSocket(socket, { type: "roomInfo", error: "Too many attempts - wait a few seconds." }); break }
+        const room = typeof data.code === "string" ? rooms.get(data.code.toUpperCase()) : null
+        if (!room) { sendToSocket(socket, { type: "roomInfo", error: "Room not found." }); break }
+        if (room.inGame) { sendToSocket(socket, { type: "roomInfo", error: "Game already in progress." }); break }
+        if (room.players.length >= (room.bot ? 1 : 2)) { sendToSocket(socket, { type: "roomInfo", error: "Room is full." }); break }
+        sendToSocket(socket, { type: "roomInfo", code: room.code, direct: !!room.direct, private: !!room.private })
+        break
+    }
+
+    // ── WebRTC signaling: only between the two players of a DIRECT room, size-checked and rate-limited ──
+    case "rtc": {
+        const room = rooms.get(socket._roomCode)
+        if (!room || !room.direct || socket._spectator || room.bot) break
+        const now = Date.now()
+        if (!socket._rtcWin || now - socket._rtcWin > 10000) { socket._rtcWin = now; socket._rtcN = 0 }
+        if (++socket._rtcN > 60) break                                   // 60 signaling messages per 10 s is far more than a handshake needs
+        const d = data.d
+        if (!d || typeof d !== "object" || !["offer", "answer", "ice"].includes(d.k)) break
+        if (d.k === "ice") { if (!d.c || typeof d.c !== "object" || typeof d.c.candidate !== "string" || d.c.candidate.length > 400) break }
+        else if (typeof d.sdp !== "string" || d.sdp.length > 6000) break
+        const other = room.players[1 - socket._playerIdx]
+        if (other) sendToSocket(other.socket, { type: "rtc", d })
+        break
+    }
+
     // ── Bot room: the human's client computed the bot's input; send it back as the bot's ("in", p = 1) ──
     case "bin": {
         const room = rooms.get(socket._roomCode)
@@ -175,8 +214,10 @@ function handleClientMessage(socket, data, rawMsg) {
     case "createRoom": {
         let code = generateRoomCode()
         while (rooms.has(code)) code = generateRoomCode()
+        const isPrivate = data.private === true
         const room = {
-            code, public: true,
+            code, public: !isPrivate, private: isPrivate,
+            direct: isPrivate && data.direct === true,          // direct (peer-to-peer) is only ever offered in private rooms
             players:    [{ socket, charIdx: 0, colorIdx: 0, ready: false }],
             spectators: [],
             inGame: false, chars: null, colors: null, hist: [[], []], overTimer: null
@@ -185,14 +226,15 @@ function handleClientMessage(socket, data, rawMsg) {
         socket._inLobby   = false
         socket._roomCode  = code
         socket._playerIdx = 0
-        sendToSocket(socket, { type: "roomCreated", code })
-        sendToSocket(socket, { type: "roomJoined",  playerIdx: 0 })
+        sendToSocket(socket, { type: "roomCreated", code, private: room.private, direct: room.direct })
+        sendToSocket(socket, { type: "roomJoined",  playerIdx: 0, code, private: room.private, direct: room.direct })
         broadcastLobby()
         console.log(`Room ${code} created`)
         break
     }
 
     case "joinRoom": {
+        if (tooFast(socket, "lookup", 12)) { sendToSocket(socket, { type: "roomError", message: "Too many attempts - wait a few seconds." }); break }
         const room = rooms.get(data.code)
         if (!room) { sendToSocket(socket, { type: "roomError", message: "Room not found." }); break }
         if (room.players.length >= (room.bot ? 1 : 2)) { sendToSocket(socket, { type: "roomError", message: "Room is full." }); break }
@@ -203,8 +245,12 @@ function handleClientMessage(socket, data, rawMsg) {
         socket._roomCode  = data.code
         socket._playerIdx = 1
         socket._playerIdx = room.bot ? 0 : 1
-        sendToSocket(socket, { type: "roomJoined", playerIdx: socket._playerIdx, bot: !!room.bot })
+        sendToSocket(socket, { type: "roomJoined", playerIdx: socket._playerIdx, bot: !!room.bot, code: room.code, private: !!room.private, direct: !!room.direct })
         if (room.bot) sendToSocket(socket, { type: "opponentCharReady", charIdx: room.botSeat.charIdx, colorIdx: room.botSeat.colorIdx, ready: true })
+        if (room.direct && room.players.length === 2) {       // both are here: the creator offers, the joiner answers
+            sendToSocket(room.players[0].socket, { type: "rtcStart", role: "offer" })
+            sendToSocket(room.players[1].socket, { type: "rtcStart", role: "answer" })
+        }
         broadcastLobby()
         console.log(`Player joined room ${data.code}`)
         break
