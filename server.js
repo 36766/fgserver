@@ -247,6 +247,7 @@ function handleClientMessage(socket, data, rawMsg) {
         socket._playerIdx = room.bot ? 0 : 1
         sendToSocket(socket, { type: "roomJoined", playerIdx: socket._playerIdx, bot: !!room.bot, code: room.code, private: !!room.private, direct: !!room.direct })
         if (room.bot) sendToSocket(socket, { type: "opponentCharReady", charIdx: room.botSeat.charIdx, colorIdx: room.botSeat.colorIdx, ready: true })
+        if (!room.bot && room.players.length === 2) sendToSocket(room.players[0].socket, { type: "opponentJoined" })   // creator: "someone is here"
         if (room.direct && room.players.length === 2) {       // both are here: the creator offers, the joiner answers
             sendToSocket(room.players[0].socket, { type: "rtcStart", role: "offer" })
             sendToSocket(room.players[1].socket, { type: "rtcStart", role: "answer" })
